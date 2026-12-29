@@ -4,6 +4,7 @@
 // in MCP mode; all diagnostics go to stderr.
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -42,7 +43,7 @@ export function candidateChromePaths(env = process.env, platform = process.platf
       "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
     );
     if (env.LOCALAPPDATA) {
-      candidates.push(path.join(env.LOCALAPPDATA, "Google", "Chrome", "Application", "chrome.exe"));
+      candidates.push(path.win32.join(env.LOCALAPPDATA, "Google", "Chrome", "Application", "chrome.exe"));
     }
   } else if (platform === "darwin") {
     candidates.push("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
@@ -101,6 +102,73 @@ export function resolveMcpBin({
   return binPath;
 }
 
+// See Chromium's docs/user_data_dir.md for the platform and channel defaults.
+function browserDataRoots(env, platform) {
+  if (platform === "win32") {
+    const base = env.LOCALAPPDATA?.trim() || path.win32.join(env.USERPROFILE || os.homedir(), "AppData", "Local");
+    return ["Google/Chrome", "Google/Chrome Beta", "Google/Chrome Dev", "Google/Chrome SxS",
+      "Google/Chrome for Testing", "Chromium"].map((name) => path.win32.join(base, name, "User Data"));
+  }
+  const home = env.HOME || os.homedir();
+  if (platform === "darwin") {
+    return ["Google/Chrome", "Google/Chrome Beta", "Google/Chrome Dev", "Google/Chrome Canary",
+      "Google/Chrome for Testing", "Chromium"].map((name) => path.posix.join(home, "Library/Application Support", name));
+  }
+  const roots = [env.CHROME_USER_DATA_DIR].filter(Boolean);
+  const bases = new Set([path.posix.join(home, ".config"), env.XDG_CONFIG_HOME, env.CHROME_CONFIG_HOME]);
+  for (const base of bases) {
+    if (!base) continue;
+    for (const name of ["google-chrome", "google-chrome-beta", "google-chrome-unstable",
+      "google-chrome-canary", "google-chrome-for-testing", "chromium"]) {
+      roots.push(path.posix.join(base, name));
+    }
+  }
+  return roots;
+}
+
+// Resolve existing ancestors even when Chrome has yet to create the profile.
+function canonicalPath(dir) {
+  let current = path.resolve(dir);
+  const rest = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(current), ...rest);
+    } catch (err) {
+      if (err.code !== "ENOENT") throw err;
+      if (path.dirname(current) === current) {
+        return path.join(current, ...rest);
+      }
+      rest.unshift(path.basename(current));
+      current = path.dirname(current);
+    }
+  }
+}
+
+function checkProfile(profileDir, env, platform) {
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  const normalize = (dir) => platform === "linux" ? dir : dir.toLowerCase();
+  const inside = (parent, child) => {
+    const relative = paths.relative(normalize(parent), normalize(child));
+    return relative !== ".." && !relative.startsWith(".." + paths.sep) && !paths.isAbsolute(relative);
+  };
+  const local = platform === process.platform;
+  const target = local ? canonicalPath(profileDir) : profileDir;
+  if (target === paths.parse(target).root) throw new Error("Cannot use a root directory as a profile.");
+  for (const dir of browserDataRoots(env, platform)) {
+    if (inside(dir, profileDir) || (local && inside(canonicalPath(dir), target))) {
+      throw new Error("Cannot use the default Chrome User Data directory or a profile inside it.");
+    }
+  }
+}
+
+function checkedInitialUrl(value) {
+  const url = value.trim() || DEFAULT_INITIAL_URL;
+  if (url.startsWith("-") || url.includes("\0")) {
+    throw new Error("CHROME_MCP_INITIAL_URL must be a URL, not a Chrome option.");
+  }
+  return url;
+}
+
 export function resolveConfig({
   env = process.env,
   argv = process.argv.slice(2),
@@ -137,14 +205,8 @@ export function resolveConfig({
       ? pathImpl.join(chromeRoot, DEFAULT_PROFILE_FOLDER)
       : pathImpl.join(pathImpl.resolve(base), DEFAULT_PROFILE_FOLDER);
 
-  if (chromeRoot && pathImpl.relative(pathImpl.join(chromeRoot, "User Data"), profileDir) === "") {
-    throw new Error("Cannot use the default Chrome User Data directory.");
-  }
-
-  const initialUrl =
-    env.CHROME_MCP_INITIAL_URL && env.CHROME_MCP_INITIAL_URL.trim()
-      ? env.CHROME_MCP_INITIAL_URL.trim()
-      : DEFAULT_INITIAL_URL;
+  checkProfile(profileDir, env, platform);
+  const initialUrl = checkedInitialUrl(env.CHROME_MCP_INITIAL_URL || "");
   const taskName = env.CHROME_MCP_TASK_NAME ? env.CHROME_MCP_TASK_NAME.trim() : "";
 
   return { ensureBrowserOnly, checkBrowserOnly, port, profileDir, initialUrl, taskName, scriptDir, env, platform };
@@ -157,7 +219,7 @@ export function buildChromeArgs({ profileDir, port, initialUrl = DEFAULT_INITIAL
     "--remote-debugging-address=127.0.0.1",
     "--no-first-run",
     "--no-default-browser-check",
-    initialUrl,
+    checkedInitialUrl(initialUrl),
   ];
 }
 
@@ -171,8 +233,11 @@ export function buildMcpArgs({ mcpBin, port }) {
 
 export function probeCdp(port, timeoutMs = PROBE_TIMEOUT_MS) {
   return new Promise((resolve) => {
+    let settled = false;
     const timer = setTimeout(() => finish(null), timeoutMs);
     function finish(info) {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       resolve(info);
       req.destroy();
@@ -229,8 +294,11 @@ function tryAcquireLock(lockPath) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = fs.openSync(lockPath, "wx");
-      fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n`);
-      fs.closeSync(fd);
+      try {
+        fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n`);
+      } finally {
+        fs.closeSync(fd);
+      }
       return true;
     } catch (err) {
       if (err?.code !== "EEXIST") {
@@ -267,7 +335,7 @@ export function tryLaunchViaScheduledTask(taskName, runner = spawnSync, platform
   if (!taskName || platform !== "win32") {
     return false;
   }
-  const schtasks = path.join(process.env.WINDIR || "C:\\Windows", "System32", "schtasks.exe");
+  const schtasks = path.win32.join(process.env.WINDIR || "C:\\Windows", "System32", "schtasks.exe");
   const res = runner(schtasks, ["/Run", "/TN", taskName], {
     stdio: "ignore",
     windowsHide: true,
@@ -379,7 +447,8 @@ async function main() {
   });
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) &&
+    pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url) {
   main().catch((err) => {
     process.stderr.write(`[chrome-mcp-launcher] ${err.message}\n`);
     process.exit(1);
