@@ -107,6 +107,7 @@ export function resolveConfig({
   scriptDir = path.dirname(fileURLToPath(import.meta.url)),
   platform = process.platform,
 } = {}) {
+  const pathImpl = platform === "win32" ? path.win32 : path.posix;
   const ensureBrowserOnly = argv.includes("--ensure-browser-only");
   const checkBrowserOnly = argv.includes("--check-browser-only");
   const port = parsePort(env.CHROME_MCP_PORT);
@@ -114,13 +115,13 @@ export function resolveConfig({
   const defaultBase =
     platform === "win32"
       ? env.LOCALAPPDATA?.trim()
-      : (env.XDG_CONFIG_HOME?.trim() || (env.HOME ? path.join(env.HOME, ".config") : ""));
+      : (env.XDG_CONFIG_HOME?.trim() || (env.HOME ? pathImpl.join(env.HOME, ".config") : ""));
   const base = override || defaultBase;
 
   if (
     !base ||
-    !path.isAbsolute(base) ||
-    path.resolve(base) === path.parse(base).root ||
+    !pathImpl.isAbsolute(base) ||
+    pathImpl.resolve(base) === pathImpl.parse(base).root ||
     (platform === "win32" && !/^[a-z]:[\\/]/i.test(base))
   ) {
     throw new Error("CHROME_MCP_PROFILE_DIR (or LOCALAPPDATA / HOME) must be an absolute, non-root local path.");
@@ -128,15 +129,15 @@ export function resolveConfig({
 
   const chromeRoot =
     platform === "win32" && env.LOCALAPPDATA?.trim()
-      ? path.join(env.LOCALAPPDATA.trim(), "Google", "Chrome")
+      ? pathImpl.join(env.LOCALAPPDATA.trim(), "Google", "Chrome")
       : null;
   const profileDir = override
-    ? path.resolve(override)
+    ? pathImpl.resolve(override)
     : chromeRoot
-      ? path.join(chromeRoot, DEFAULT_PROFILE_FOLDER)
-      : path.join(path.resolve(base), DEFAULT_PROFILE_FOLDER);
+      ? pathImpl.join(chromeRoot, DEFAULT_PROFILE_FOLDER)
+      : pathImpl.join(pathImpl.resolve(base), DEFAULT_PROFILE_FOLDER);
 
-  if (chromeRoot && path.relative(path.join(chromeRoot, "User Data"), profileDir) === "") {
+  if (chromeRoot && pathImpl.relative(pathImpl.join(chromeRoot, "User Data"), profileDir) === "") {
     throw new Error("Cannot use the default Chrome User Data directory.");
   }
 
